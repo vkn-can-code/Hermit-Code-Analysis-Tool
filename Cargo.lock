@@ -1018,6 +1018,7 @@ dependencies = [
  "hermit-security",
  "hermit-tests",
  "serde",
+ "tempfile",
  "toml",
  "tracing",
 ]
