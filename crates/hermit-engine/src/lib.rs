@@ -215,7 +215,9 @@ pub fn analyze_with_progress(
     let code_paths: Vec<PathBuf> = files
         .iter()
         .filter(|f| f.language.is_some())
-        .map(|f| f.path.clone())
+        // libgit2 filters paths before detecting renames, so it needs both sides.
+        .flat_map(|f| std::iter::once(&f.path).chain(&f.old_path))
+        .cloned()
         .collect();
     let patch = if code_paths.is_empty() {
         String::new()
@@ -381,5 +383,67 @@ pub fn load_config(repo: &Path, explicit: Option<&Path>) -> Result<Config> {
     match path {
         Some(p) => Config::from_toml(&std::fs::read_to_string(&p)?).map(Config::with_env),
         None => Ok(Config::default().with_env()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, process::Command};
+
+    #[test]
+    fn review_patch_preserves_renames_with_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Hermit",
+                    "-c",
+                    "user.email=hermit@localhost",
+                ])
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        let source = "def total(items):\n    subtotal = sum(items)\n    fee = 1\n    return subtotal + fee\n";
+        fs::write(repo.join("old.py"), source)?;
+        git(&["add", "old.py"]);
+        git(&["commit", "-qm", "base"]);
+        git(&["mv", "old.py", "new.py"]);
+        fs::write(repo.join("new.py"), source.replace("fee = 1", "fee = 2"))?;
+        git(&["commit", "-qam", "rename and adjust fee"]);
+
+        let mut cfg = Config::default();
+        cfg.security.semgrep = false;
+        let analysis = analyze(
+            &Request {
+                repo,
+                base: "HEAD^",
+                head: "HEAD",
+                name: None,
+            },
+            &cfg,
+        )?;
+        assert_eq!(
+            analysis.report.files[0].status,
+            hermit_core::FileStatus::Renamed
+        );
+        assert!(
+            analysis.patch.contains("      | -     fee = 1"),
+            "{}",
+            analysis.patch
+        );
+        assert!(analysis.patch.contains("    3 | +     fee = 2"));
+        assert!(analysis.patch.contains("    1 |   def total(items):"));
+        Ok(())
     }
 }
